@@ -10,6 +10,9 @@ References:
     - Strahler, A.N. (1952) - Hypsometric analysis
     - Schumm, S.A. (1956) - Evolution of drainage systems
     - Gray, D.M. (1961) - Synthetic unit hydrographs
+    - Melton, M.A. (1957) - Ruggedness number
+    - Benson, M.A. (1962) - 10-85 % main-channel slope
+    - Lin, P. et al. (2019) - MERIT-Basins river network
     - Horn, B.K.P. (1981) - Hill shading and the reflectance map
 """
 
@@ -17,9 +20,10 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Tuple, Dict, Optional, Union
+from typing import Any, Tuple, Dict, Optional, Union
 import numpy as np
 
+from aihydro_watershed.characterize import stream_network as _sn
 from aihydro_watershed.characterize._dem import SlopeUnavailableError, _metric_spacing
 
 try:
@@ -41,15 +45,10 @@ except ImportError:
 
 log = logging.getLogger(__name__)
 
-# Quality flag for the stream-network metrics. ``_compute_stream_metrics_approximate`` does not
-# extract a stream network: drainage density is an empirical function of relief, main-channel
-# length is 1.5 x basin length, and the rest is derived from those two. These ten keys are
-# stand-ins, not measurements, and every output path labels them.
-APPROXIMATED_NO_STREAM_NETWORK = "APPROXIMATED_NO_STREAM_NETWORK"
-APPROXIMATED_STREAM_ATTRS: Tuple[str, ...] = (
-    "D_km_per_km2", "Rn", "C_km2_per_km", "Rf", "Cf_per_km2", "MCh_km",
-    "Cs_m_per_m", "Slope_10_85_m_per_m", "HKR", "G_Gray",
-)
+# The ten stream-network keys: eight come from ``characterize.stream_network`` (MERIT-Basins reaches and a
+# MERIT Hydro longest flow path), HKR and G_Gray are recomputed from them. A value that cannot be computed is
+# NaN with a reason in ``stream_network_flags``; there is no estimate to fall back to.
+STREAM_NETWORK_ATTRS: Tuple[str, ...] = _sn.STREAM_NETWORK_KEYS
 
 
 def _metric_crs_for_geom(geom) -> str:
@@ -133,8 +132,11 @@ def extract_geomorphic_parameters(
     outlet_lat: float,
     outlet_lon: float,
     dem_resolution: int = 30,
-    stream_threshold: Optional[float] = None
-) -> Tuple[Dict[str, float], Dict[str, str]]:
+    stream_threshold: Optional[float] = None,
+    delineation_method: Optional[str] = None,
+    merit_assets: Optional["_sn.MeritAssets"] = None,
+    stage_merit: bool = True,
+) -> Tuple[Dict[str, Any], Dict[str, str]]:
     """
     Extract comprehensive set of 28 geomorphic parameters for watershed characterization.
     
@@ -153,12 +155,22 @@ def extract_geomorphic_parameters(
     dem_resolution : int, optional
         DEM resolution in meters (default: 30)
     stream_threshold : float, optional
-        Flow accumulation threshold for stream extraction (default: auto-calculated)
+        Unused (kept for call compatibility). The stream network is the MERIT-Basins river network,
+        whose channel-initiation area is fixed at about 25 km2 (``stream_network_threshold_km2``).
+    delineation_method : str, optional
+        Method that produced ``watershed_gdf`` (the delineation result's ``method_used``). It is recorded as
+        ``delineation_method_used``; a method other than the MERIT-Basins tiers raises
+        ``STREAM_NETWORK_TIER_MISMATCH`` and an unknown one ``STREAM_NETWORK_TIER_UNKNOWN``.
+    merit_assets : MeritAssets, optional
+        Pre-resolved ``rivers##.db`` / ``flowdir##.tif`` (skips the lookup).
+    stage_merit : bool
+        Stage missing MERIT files under the owner's auto-stage policy (default True); False never downloads.
         
     Returns
     -------
     geomorph_attrs : dict
-        Dictionary of 28 geomorphic parameters
+        Dictionary of 28 geomorphic parameters, plus ``stream_network`` (metadata record) and
+        ``stream_network_flags`` (list of flag strings)
     geomorph_units : dict
         Dictionary of units for each parameter
         
@@ -180,11 +192,10 @@ def extract_geomorphic_parameters(
     - Shape indices (5): Rff, Rc, Re, Sb, Ru
     - Relief metrics (3): H, Rh, Rp
     - Slope characteristics (2): Ls, Cs
-    - Stream network (7): D, Rn, C, Rf, Cf, MCh, Slope_10_85 (approximate: empirical
-      stand-ins, no stream network is extracted; see ``APPROXIMATED_STREAM_ATTRS``)
-    - Advanced indices (3): HKR, G, M (HKR and G inherit the stand-ins)
-
-    The output carries ``stream_metrics_flag`` (``APPROXIMATED_NO_STREAM_NETWORK``) on every path.
+    - Stream network (7): D, Rn, C, Rf, Cf, MCh, Slope_10_85, computed from the MERIT-Basins river
+      network and the MERIT Hydro longest flow path (``characterize.stream_network``); NaN with a reason
+      in ``stream_network_flags`` when either cannot be read
+    - Advanced indices (3): HKR, G, M (HKR and G are recomputed from Cs and D)
     - Additional metrics (4): % water/wetland, % urban, CN, % sinks
     """
     try:
@@ -217,12 +228,21 @@ def extract_geomorphic_parameters(
         print("  - Computing slope characteristics...")
         Ls = relief_metrics.get('mean_slope_pct', np.nan)
         
-        # 5. Stream network metrics (simplified - without actual stream extraction)
-        print("  - Computing stream network approximations...")
-        stream_metrics = _compute_stream_metrics_approximate(
-            DA_km2, Lp_km, relief_metrics
+        # 5. Stream network metrics: MERIT-Basins reaches + longest flow path (NaN, never an estimate)
+        print("  - Computing stream network metrics...")
+        sn = _sn.compute_stream_network_metrics(
+            geom, outlet_lat, outlet_lon,
+            DA_km2=DA_km2, Lp_km=Lp_km, H_m=relief_metrics.get('H_m', np.nan),
+            dem=relief_metrics.get('_dem'), dem_source=relief_metrics.get('_dem_product'),
+            delineation_method=delineation_method, assets=merit_assets, stage=stage_merit,
         )
-        
+        stream_metrics = {
+            'D_km_per_km2': sn.metrics['D_km_per_km2'], 'Rn': sn.metrics['Rn'],
+            'C_km2_per_km': sn.metrics['C_km2_per_km'], 'Rf': sn.metrics['Rf'],
+            'Cf_per_km2': sn.metrics['Cf_per_km2'], 'MCh_km': sn.metrics['MCh_km'],
+            'Cs': sn.metrics['Cs_m_per_m'], 'Slope_10_85': sn.metrics['Slope_10_85_m_per_m'],
+        }
+
         # 6. Advanced indices
         print("  - Computing advanced indices...")
         advanced_indices = _compute_advanced_indices(
@@ -288,9 +308,9 @@ def extract_geomorphic_parameters(
         if relief_metrics.get('flag'):
             geomorph_attrs["relief_flag"] = relief_metrics['flag']
 
-        # Label the stand-in stream metrics (values are not changed). Present on the normal and
-        # the relief-failure paths alike: a NaN here is still a stand-in-derived key.
-        geomorph_attrs["stream_metrics_flag"] = APPROXIMATED_NO_STREAM_NETWORK
+        # Provenance of the stream-network keys and the reason for any NaN among them.
+        geomorph_attrs["stream_network"] = dict(sn.meta)
+        geomorph_attrs["stream_network_flags"] = list(sn.flags)
 
         # Units dictionary
         geomorph_units = {
@@ -338,7 +358,8 @@ def extract_geomorphic_parameters(
             "CN_weighted", "pct_sinks"
         ]
         failed = {k: np.nan for k in param_names}
-        failed["stream_metrics_flag"] = APPROXIMATED_NO_STREAM_NETWORK
+        failed["stream_network_flags"] = [_sn.NETWORK_UNAVAILABLE_PREFIX + "computation_failed",
+                                          _sn.FLOWPATH_UNAVAILABLE_PREFIX + "computation_failed"]
         return failed, {}
 
 
@@ -630,7 +651,9 @@ def _compute_relief_metrics(
             'mean_slope_pct': mean_slope_pct,
             'outlet_elev': outlet_elev,
             'z_max': z_max,
-            'Lb_m': Lb_m / 1000.0  # convert to km
+            # private: the DEM already fetched, reused for the flow-path elevation profile
+            '_dem': dem,
+            '_dem_product': f"{_dem_product} ({_dem_source})",
         }
         
     except Exception as e:
@@ -643,86 +666,7 @@ def _compute_relief_metrics(
             'mean_slope_pct': np.nan,
             'outlet_elev': np.nan,
             'z_max': np.nan,
-            'Lb_m': np.nan
         }
-
-
-def _compute_stream_metrics_approximate(
-    DA_km2: float,
-    Lp_km: float,
-    relief_metrics: Dict[str, float]
-) -> Dict[str, float]:
-    """
-    Compute approximate stream network metrics (empirical stand-ins, no network).
-
-    Note: this is NOT a stream-network measurement. D = 0.5 + H/1000 km/km2 (clamped to
-    [0.5, 5]), MCh = 1.5 x basin length, and Rn, C, Rf, Cf, Cs, Slope_10_85 follow from those
-    two; the callers label every derived key ``APPROXIMATED_NO_STREAM_NETWORK``. Use a
-    stream network from flow accumulation or a hydrography product for real values.
-    """
-    try:
-        # Approximate drainage density using empirical relationship
-        # Typical range: 0.5-5.0 km/km² (Horton 1945)
-        # Here we use a simple approximation based on basin characteristics
-        
-        H_m = relief_metrics.get('H_m', 0)
-        Lb_km = relief_metrics.get('Lb_m', np.nan)
-
-        # Relief unavailable (NaN H_m): max(0.5, min(nan, 5.0)) would turn it into a made-up
-        # drainage density of 0.5 and with it D, C, Rf, Cf. Everything derived from H_m is NaN.
-        if H_m is None or not np.isfinite(H_m):
-            MCh = 1.5 * Lb_km if (Lb_km is not None and np.isfinite(Lb_km)) else np.nan
-            out = {k: np.nan for k in [
-                'D_km_per_km2', 'Rn', 'C_km2_per_km', 'Rf', 'Cf_per_km2', 'Cs', 'Slope_10_85'
-            ]}
-            out['MCh_km'] = MCh
-            return out
-        
-        # Drainage density approximation (increases with relief and decreases with area)
-        D_km_per_km2 = 0.5 + (H_m / 1000.0)  # Rough approximation
-        D_km_per_km2 = max(0.5, min(D_km_per_km2, 5.0))  # Constrain to reasonable range
-        
-        # Ruggedness number (Melton 1957)
-        Rn = (H_m / 1000.0) * D_km_per_km2
-        
-        # Constant of channel maintenance (Schumm 1956)
-        C_km2_per_km = 1.0 / D_km_per_km2 if D_km_per_km2 > 0 else np.nan
-        
-        # Fineness ratio
-        total_stream_len_km = D_km_per_km2 * DA_km2
-        Rf = total_stream_len_km / Lp_km if Lp_km > 0 else np.nan
-        
-        # Stream frequency (approximate)
-        # Assume typical stream segment length ~ 1 km
-        n_segments = total_stream_len_km
-        Cf_per_km2 = n_segments / DA_km2 if DA_km2 > 0 else np.nan
-        
-        # Main channel length (approximate as ~1.5 * basin length)
-        MCh_km = 1.5 * Lb_km if not np.isnan(Lb_km) else np.nan
-        
-        # Main channel slope
-        Cs = (H_m / (MCh_km * 1000.0)) if (MCh_km and MCh_km > 0) else np.nan
-        
-        # 10-85% slope (approximate)
-        Slope_10_85 = 0.75 * Cs if not np.isnan(Cs) else np.nan
-        
-        return {
-            'D_km_per_km2': D_km_per_km2,
-            'Rn': Rn,
-            'C_km2_per_km': C_km2_per_km,
-            'Rf': Rf,
-            'Cf_per_km2': Cf_per_km2,
-            'MCh_km': MCh_km,
-            'Cs': Cs,
-            'Slope_10_85': Slope_10_85
-        }
-        
-    except Exception as e:
-        print(f"    Warning: Stream metrics approximation failed: {e}")
-        return {k: np.nan for k in [
-            'D_km_per_km2', 'Rn', 'C_km2_per_km', 'Rf',
-            'Cf_per_km2', 'MCh_km', 'Cs', 'Slope_10_85'
-        ]}
 
 
 def _compute_advanced_indices(
@@ -813,7 +757,7 @@ def get_geomorphic_summary(
     summary += f"  Relief Ratio (Rh): {params['Rh']:.4f}\n"
     summary += f"  Mean Basin Slope: {params['Ls_pct']:.2f} {units['Ls_pct']}\n\n"
     
-    summary += "STREAM NETWORK (approximate: empirical stand-ins, no stream network extracted):\n"
+    summary += "STREAM NETWORK (MERIT-Basins rivers, ~25 km2 initiation; NaN = not computable):\n"
     summary += f"  Drainage Density (D): {params['D_km_per_km2']:.3f} {units['D_km_per_km2']}\n"
     summary += f"  Stream Frequency (Cf): {params['Cf_per_km2']:.3f} {units['Cf_per_km2']}\n"
     summary += f"  Main Channel Length: {params['MCh_km']:.2f} {units['MCh_km']}\n\n"
@@ -832,6 +776,7 @@ def extract_geomorphic_parameters_result(
     outlet_lat: float,
     outlet_lon: float,
     dem_resolution: int = 30,
+    delineation_method: Optional[str] = None,
 ) -> "HydroResult":
     """
     Extract 28 geomorphic parameters. Accepts GeoJSON dict, returns HydroResult.
@@ -850,15 +795,21 @@ def extract_geomorphic_parameters_result(
         Outlet longitude (from delineate_watershed result.data['gauge_lon'])
     dem_resolution : int
         DEM resolution in metres (default 30)
+    delineation_method : str, optional
+        ``method_used`` of the delineation that produced the polygon; recorded as
+        ``delineation_method_used`` and compared with the MERIT-Basins tiers (see
+        ``extract_geomorphic_parameters``).
 
     Returns
     -------
     HydroResult
-        result.data: 28 float parameters + '_units' dict, plus ``stream_metrics_flag``,
-        ``quality_flags`` (always contains ``APPROXIMATED_NO_STREAM_NETWORK``) and
-        ``approximated_attrs`` (the ten keys that are empirical stand-ins, not stream-network
-        measurements: D_km_per_km2, Rn, C_km2_per_km, Rf, Cf_per_km2, MCh_km, Cs_m_per_m,
-        Slope_10_85_m_per_m, HKR, G_Gray)
+        result.data: 28 float parameters + '_units' dict, plus ``stream_network`` (metadata: source,
+        ``stream_network_threshold_km2``, ``flowpath_source``, ``clip_rule``, ``n_reaches``,
+        ``delineation_method_used``) and ``quality_flags`` / ``stream_network_flags``
+        (``STREAM_NETWORK_TIER_MISMATCH``, ``BELOW_NETWORK_THRESHOLD``,
+        ``stream_network_unavailable:<reason>``, ``flowpath_unavailable:<reason>``). The ten stream keys
+        (D_km_per_km2, Rn, C_km2_per_km, Rf, Cf_per_km2, MCh_km, Cs_m_per_m, Slope_10_85_m_per_m, HKR,
+        G_Gray) are measured from the network or ``None``.
         result.meta: FAIR provenance
     """
     if not _DEPS_AVAILABLE:
@@ -876,12 +827,13 @@ def extract_geomorphic_parameters_result(
             outlet_lat=outlet_lat,
             outlet_lon=outlet_lon,
             dem_resolution=dem_resolution,
+            delineation_method=delineation_method,
         )
 
         # Convert all values to JSON-serializable floats
         clean = {}
         for k, v in params.items():
-            if isinstance(v, str):          # relief_flag / stream_metrics_flag: keep the reason, do not null it
+            if isinstance(v, (str, dict, list)):   # relief_flag, stream_network meta/flags: keep, do not null
                 clean[k] = v
                 continue
             try:
@@ -890,8 +842,7 @@ def extract_geomorphic_parameters_result(
             except (TypeError, ValueError):
                 clean[k] = None
         clean["_units"] = units
-        clean["quality_flags"] = [APPROXIMATED_NO_STREAM_NETWORK]
-        clean["approximated_attrs"] = list(APPROXIMATED_STREAM_ATTRS)
+        clean["quality_flags"] = list(clean.get("stream_network_flags") or [])
 
         from aihydro_watershed._version import tool_version as _get_version, version_params as _version_params
 
@@ -911,13 +862,22 @@ def extract_geomorphic_parameters_result(
                             "  url={https://www.usgs.gov/3d-elevation-program}\n"
                             "}"
                         ),
-                    )
+                    ),
+                    DataSource(
+                        name="MERIT-Basins / MERIT Hydro",
+                        url="https://www.reachhydro.org/home/params/merit-basins",
+                        citation=(
+                            "Lin et al. 2019 (MERIT-Basins), https://www.reachhydro.org/home/params/merit-basins; "
+                            "Yamazaki et al. 2019 (MERIT Hydro), https://doi.org/10.1029/2019WR024873"
+                        ),
+                    ),
                 ],
                 params={
                     **_version_params(),
                     "outlet_lat": outlet_lat,
                     "outlet_lon": outlet_lon,
                     "dem_resolution": dem_resolution,
+                    "delineation_method": delineation_method,
                 },
             ),
         )

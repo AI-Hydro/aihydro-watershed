@@ -85,7 +85,7 @@ aihydro-watershed signatures --flow-csv q.csv --area-km2 250 --geojson basin.geo
 | `delineation` | Global pour-point / gauge delineation. Tiers: NLDI (CONUS NHD-indexed), MERIT-Basins hybrid (default outside CONUS: vector assembly of unit catchments + raster refinement of the terminal catchment), MERIT-Hydro/pyflwdir (local flowdir cache, Earth Engine). Auto-routing chooses the best available tier. |
 | `merit` | MERIT-Hydro / MERIT-Basins data management: per-region vectors and rasters pinned by SHA-256, map layers, region presets. |
 | `tiles` | Local river PMTiles built from staged MERIT-Basins `rivers##.db` (basemap slice B2). See [River tiles](#river-tiles-merit-basins-pmtiles). |
-| `characterize` | Geomorphic parameters (28 indices), watershed attributes, topographic wetness index. |
+| `characterize` | Geomorphic parameters (28 indices; since 0.5.0 the stream-network keys D, Cf, C, Rf, Rn, MCh, Cs, Slope_10_85, HKR and G_Gray are computed from MERIT-Basins reaches and a MERIT Hydro longest flow path, or NaN with a reason), watershed attributes, topographic wetness index. |
 | `terrain` | Curve number (TR-55, AMC II), event runoff (SCS-CN), RUSLE erosion. SSURGO soil attributes in CONUS (recorded hydrologic group and erodibility Kw via gNATSGO + Soil Data Access), POLARIS/SoilGrids elsewhere. |
 | `signatures` | Baseflow index (Lyne-Hollick, Ladson 2013 recipe as used by CAMELS), flow-duration curve, flood frequency (Gumbel/GEV), drought indices (SPI, SPEI, Palmer). |
 

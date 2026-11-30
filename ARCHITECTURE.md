@@ -95,7 +95,8 @@ aihydro_watershed/
 │
 ├── characterize/            WATERSHED SHAPE & MORPHOLOGY
 │   ├── watershed.py         area, perimeter, compactness index
-│   ├── geomorphic.py        slope, hypsometric curve, drainage density (empirical stand-in, flagged APPROXIMATED_NO_STREAM_NETWORK)
+│   ├── geomorphic.py        slope, hypsometric curve, relief; stream-network keys via stream_network.py
+│   ├── stream_network.py    D, Cf, C, Rf, Rn, MCh, Cs, Slope_10_85 from MERIT-Basins reaches + longest flow path
 │   ├── twi.py               Topographic Wetness Index (TWI)
 │   └── _dem.py              Internal DEM preparation helpers
 │

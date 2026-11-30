@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.4.8] - unreleased
+
+### Changed: stream-network metrics are labelled as empirical stand-ins (no value change)
+
+`_compute_stream_metrics_approximate` does not extract a stream network. `D_km_per_km2 = 0.5 + H_m/1000` (clamped to [0.5, 5]), `MCh_km = 1.5 * Lb_km`, and `Rn`, `C_km2_per_km`, `Rf`, `Cf_per_km2` (assumes 1 km segments), `Cs_m_per_m` (relief over the guessed length, not a channel slope) and `Slope_10_85_m_per_m = 0.75 * Cs` follow from those two; `HKR` and `G_Gray` inherit them. These ten keys were presented as measured stream metrics. Values are unchanged (pinned bit-identical in `tests/test_stream_metrics_flag.py`); only the labelling changes.
+
+- `extract_geomorphic_parameters` returns `stream_metrics_flag = "APPROXIMATED_NO_STREAM_NETWORK"` on the normal path, the relief-failure path and the all-NaN error path.
+- `extract_geomorphic_parameters_result` keeps it in `data` and adds `data["quality_flags"] = ["APPROXIMATED_NO_STREAM_NETWORK"]` and `data["approximated_attrs"]` (the ten keys). Constants `APPROXIMATED_NO_STREAM_NETWORK` and `APPROXIMATED_STREAM_ATTRS` live in `aihydro_watershed.characterize.geomorphic`.
+- Docstrings and the text summary say "approximate / empirical stand-ins".
+- Not changed: the stand-in formulas. They are replaced by metrics computed from a real network in a later (breaking-value) release.
+- Tests: `tests/test_stream_metrics_flag.py`.
+
 ## [0.4.7] - 2026-11-18
 
 ### Fixed: area check skipped on NLDI-served results (0.4.6)

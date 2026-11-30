@@ -37,7 +37,9 @@ def assets(tmp_path):
 
 
 def _run(assets, **kw):
-    args = dict(DA_km2=2.0, Lp_km=6.0, H_m=500.0, dem=_dem(), dem_source="toy", delineation_method="merit_basins_hybrid")
+    # the toy basin is far smaller than the 25 km2 network threshold; the threshold tests pass their own
+    args = dict(DA_km2=2.0, Lp_km=6.0, H_m=500.0, dem=_dem(), dem_source="toy", delineation_method="merit_basins_hybrid",
+                threshold_km2=0.0)
     args.update(kw)
     return SN.compute_stream_network_metrics(POLY, 40.0025, 0.007, assets=assets, **args)
 
@@ -237,7 +239,7 @@ def test_region_unresolved_gives_all_nan():
 
 def test_below_network_threshold_when_no_reach_touches_the_basin(tmp_path):
     a = SN.MeritAssets("73", _write_rivers(tmp_path / "r.db", REACHES[-1:]), _write_flowdir(tmp_path / "f.tif"))
-    res = _run(a)
+    res = _run(a, DA_km2=10.0, threshold_km2=None)             # smaller than the 25 km2 network threshold
     assert "BELOW_NETWORK_THRESHOLD" in res.flags and res.meta["n_reaches"] == 0
     _nan(res, *NETWORK_KEYS)
     assert math.isfinite(res.metrics["MCh_km"])             # the flow path does not need the network
@@ -296,10 +298,20 @@ def test_there_is_no_estimate_to_fall_back_to():
 
 # ── asset resolution ──────────────────────────────────────────────────────────────────────────────
 
+class _St:
+    def __init__(self, message):
+        self.message = message
+
+
 class _Mgr:
-    def __init__(self, *, rivers=None, flowdir=None, pfaf="73", raises=None, integrity=False, stage_gives=False):
+    def __init__(self, *, rivers=None, flowdir=None, pfaf="73", raises=None, integrity=False, stage_gives=False,
+                 refuse=None):
         self._r, self._f, self.pfaf, self._raises, self._integrity = rivers, flowdir, pfaf, raises, integrity
-        self.stage_gives, self.calls = stage_gives, []
+        self.stage_gives, self.refuse, self.calls = stage_gives, refuse, []
+
+    def _may_stage(self):
+        import os
+        return self.stage_gives and not self.refuse and os.environ.get("AIHYDRO_MERIT_AUTO_STAGE") != "never"
 
     def resolve_pfaf_code(self, lat, lon):
         if self._raises:
@@ -320,13 +332,15 @@ class _Mgr:
 
     def auto_stage_vectors(self, pfaf):
         self.calls.append("vectors")
-        if self.stage_gives:
+        if self._may_stage():
             self._r = "staged-rivers"
+        return _St(self.refuse or "")
 
     def auto_stage_flowdir(self, pfaf):
         self.calls.append("flowdir")
-        if self.stage_gives:
+        if self._may_stage():
             self._f = "staged-flowdir"
+        return _St(self.refuse or "")
 
 
 def test_resolve_reports_not_staged_without_downloading_when_stage_is_false():
@@ -349,7 +363,8 @@ def test_resolve_never_stages_when_policy_is_never(monkeypatch):
     monkeypatch.setenv("AIHYDRO_MERIT_AUTO_STAGE", "never")
     m = _Mgr(stage_gives=True)
     a = SN.resolve_merit_assets(40.0, 0.0, manager=m, stage=True)
-    assert m.calls == [] and a.rivers_reason == "rivers_not_staged"
+    assert a.rivers_db is None and a.flowdir is None        # the manager enforces the policy; nothing staged
+    assert a.rivers_reason == "rivers_not_staged"
 
 
 def test_resolve_region_errors_become_reasons(monkeypatch):
@@ -363,3 +378,88 @@ def test_resolve_region_errors_become_reasons(monkeypatch):
 def test_resolve_integrity_failure_is_not_used():
     a = SN.resolve_merit_assets(40.0, 0.0, manager=_Mgr(integrity=True), stage=False)
     assert a.rivers_db is None and a.rivers_reason == "rivers_integrity_check_failed"
+
+
+def test_policy_refusal_message_is_carried_in_the_reason(monkeypatch):
+    monkeypatch.setenv("AIHYDRO_MERIT_AUTO_STAGE", "tiered")
+    msg = "MERIT-Basins vectors for Pfaf 73 are ~2.5 GB (> 2 GB auto-stage limit); stage explicitly with merit_ensure_basins_region"
+    a = SN.resolve_merit_assets(40.0, 0.0, manager=_Mgr(stage_gives=True, refuse=msg))
+    assert a.rivers_reason.startswith("rivers_not_staged (") and "2 GB auto-stage limit" in a.rivers_reason
+    assert a.flowdir_reason.startswith("flowdir_not_staged (")
+    res = SN.compute_stream_network_metrics(POLY, 40.0025, 0.007, DA_km2=2.0, Lp_km=6.0, H_m=1.0, assets=a)
+    assert any("2 GB auto-stage limit" in f for f in res.flags)
+
+
+# ── sub-threshold basins, truncation, outlet offset, profile gaps ─────────────────────────────────
+
+def test_basin_below_the_network_threshold_gets_no_sliver_density_even_if_a_river_touches_it(assets):
+    res = _run(assets, DA_km2=24.9, threshold_km2=None)          # default 25 km2; reaches do touch the polygon
+    assert res.flags == ["BELOW_NETWORK_THRESHOLD"] and res.meta["n_reaches"] == 5
+    _nan(res, *NETWORK_KEYS)
+    assert math.isfinite(res.metrics["MCh_km"])
+
+
+def test_basin_at_the_threshold_with_reaches_is_computed(assets):
+    res = _run(assets, DA_km2=25.0, threshold_km2=None)
+    assert res.flags == [] and math.isfinite(res.metrics["D_km_per_km2"])
+
+
+def test_large_basin_with_no_reaches_is_unavailable_not_below_threshold(tmp_path):
+    a = SN.MeritAssets("73", _write_rivers(tmp_path / "r.db", REACHES[-1:]), _write_flowdir(tmp_path / "f.tif"))
+    res = _run(a, DA_km2=60.0, threshold_km2=None)
+    assert res.flags == ["stream_network_unavailable:no_reaches_in_region"]
+    _nan(res, *NETWORK_KEYS)
+
+
+def test_polygon_partly_outside_the_flowdir_raster_is_refused(tmp_path):
+    a = SN.MeritAssets("73", _write_rivers(tmp_path / "r.db"), _write_flowdir(tmp_path / "f.tif"))
+    wide = box(0.0, 40.002, 0.009, 40.005)                     # raster ends at lon 0.007
+    res = SN.compute_stream_network_metrics(wide, 40.0025, 0.007, DA_km2=2.0, Lp_km=6.0, H_m=1.0, assets=a,
+                                            threshold_km2=0.0)
+    assert "flowpath_unavailable:polygon_exceeds_flowdir" in res.flags
+    assert "stream_network_unavailable:polygon_exceeds_region" in res.flags
+    _nan(res, *NETWORK_KEYS, *PATH_KEYS)
+
+
+def test_size_guard_refuses_a_huge_window_with_a_reason(assets, monkeypatch):
+    monkeypatch.setattr(SN, "MAX_FLOWDIR_CELLS", 10)
+    res = _run(assets)
+    assert any(f.startswith("flowpath_unavailable:polygon_too_large:") and "_cells_over_10" in f for f in res.flags)
+    _nan(res, *PATH_KEYS)
+
+
+def test_far_outlet_request_raises_the_offset_flag_and_keeps_the_value(assets):
+    near = _run(assets)
+    assert "FLOWPATH_OUTLET_OFFSET" not in near.flags
+    far = SN.compute_stream_network_metrics(POLY, 40.0025, 0.0, DA_km2=2.0, Lp_km=6.0, H_m=500.0, dem=_dem(),
+                                            assets=assets, delineation_method="merit_basins_hybrid",
+                                            threshold_km2=0.0)
+    assert "FLOWPATH_OUTLET_OFFSET" in far.flags
+    off, thr = far.meta["flowpath_outlet_offset_km"], far.meta["flowpath_outlet_offset_threshold_km"]
+    assert off > thr > 0.2 and math.isfinite(far.metrics["MCh_km"])
+
+
+def _dem_with_gap(n_cells_missing):
+    d = _dem()
+    for (r, c) in PATH_RC[1:1 + n_cells_missing]:
+        d.values[2 * r:2 * r + 2, 2 * c:2 * c + 2] = np.nan
+    return d
+
+
+def test_elevation_gaps_over_five_percent_make_the_slopes_nan(assets):
+    res = _run(assets, dem=_dem_with_gap(1))                     # 1 of 7 path cells = 14 % missing
+    assert "flowpath_unavailable:elevation_gaps" in res.flags
+    _nan(res, "Cs_m_per_m", "Slope_10_85_m_per_m")
+    assert math.isfinite(res.metrics["MCh_km"]) and res.meta["flowpath_elevation_coverage"] == pytest.approx(6 / 7)
+
+
+def test_cs_divides_by_the_full_path_length_when_a_small_gap_is_tolerated():
+    dist = np.arange(101) * 100.0
+    z = np.arange(101) * 1.0 + 100.0
+    z[50] = NAN                                                  # 1 % missing, interior
+    cs, s1085, _ = SN.profile_slopes(dist, z)
+    assert cs == pytest.approx(100.0 / 10000.0, abs=1e-12)
+    assert s1085 == pytest.approx(0.01, abs=1e-12)
+    z2 = np.arange(101) * 1.0 + 100.0
+    z2[:10] = NAN                                                # valid cells span only 90 % of the path
+    assert all(math.isnan(v) for v in SN.profile_slopes(dist, z2))

@@ -25,6 +25,7 @@ KEYS = SN.STREAM_NETWORK_KEYS
 def region(tmp_path, monkeypatch):
     a = SN.MeritAssets("73", _write_rivers(tmp_path / "r.db"), _write_flowdir(tmp_path / "f.tif"))
     monkeypatch.setattr(SN, "resolve_merit_assets", lambda lat, lon, **k: a)
+    monkeypatch.setattr(SN, "STREAM_NETWORK_THRESHOLD_KM2", 0.0)    # the toy basin is far below 25 km2
 
     def relief(geom, lat, lon, resolution=30):
         return {"H_m": 500.0, "Rh": 0.1, "Rp": 0.1, "mean_slope_pct": 5.0, "outlet_elev": 100.0, "z_max": 600.0,
@@ -78,7 +79,7 @@ def test_result_wrapper_surfaces_meta_flags_and_is_json_serialisable(region):
     d = res.data
     assert d["quality_flags"] == ["STREAM_NETWORK_TIER_MISMATCH"] == d["stream_network_flags"]
     assert d["stream_network"]["delineation_method_used"] == "nldi_comid"
-    assert d["stream_network"]["stream_network_threshold_km2"] == 25.0
+    assert d["stream_network"]["stream_network_threshold_km2"] == SN.STREAM_NETWORK_THRESHOLD_KM2
     assert all(isinstance(d[k], float) for k in KEYS)
     assert "approximated_attrs" not in d and "stream_metrics_flag" not in d
     assert res.meta.params["delineation_method"] == "nldi_comid"

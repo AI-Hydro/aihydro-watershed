@@ -67,6 +67,16 @@ CLIP_RULE = (
 )
 OUTLET_RULE = "cell with the largest upstream cell count inside the basin polygon (all_touched mask)"
 LINK_MIN_INSIDE_FRACTION = 0.5
+#: Flow-direction window larger than this many cells is refused (about 200,000 km2 at 3 arc-seconds): the
+#: routing holds several int64 arrays of this size, so the cap bounds memory at a few GB.
+MAX_FLOWDIR_CELLS = 25_000_000
+#: Fraction of the flow path that must have a valid DEM value for Cs and Slope_10_85 to be reported.
+MIN_PROFILE_COVERAGE = 0.95
+#: The requested outlet may be this many flow-direction cells from the outlet cell before
+#: ``FLOWPATH_OUTLET_OFFSET`` is raised. The cell is the largest-upstream-count cell in the polygon, the
+#: gauge sits at most about one cell from it on a correct delineation, so 3 cells (about 0.27 km at
+#: 3 arc-seconds) separates a snap difference from a different channel. The value is kept either way.
+OUTLET_OFFSET_CELLS = 3
 LONGEST_PATH_PROFILE_FRACTIONS = (0.10, 0.85)
 
 # Delineation methods that use the same MERIT-Basins / MERIT Hydro data as this network.
@@ -75,6 +85,7 @@ MERIT_NETWORK_TIERS = ("merit_basins_hybrid", "merit_basins", "merit_hybrid")
 TIER_MISMATCH_FLAG = "STREAM_NETWORK_TIER_MISMATCH"
 TIER_UNKNOWN_FLAG = "STREAM_NETWORK_TIER_UNKNOWN"
 BELOW_THRESHOLD_FLAG = "BELOW_NETWORK_THRESHOLD"
+OUTLET_OFFSET_FLAG = "FLOWPATH_OUTLET_OFFSET"
 NETWORK_UNAVAILABLE_PREFIX = "stream_network_unavailable:"
 FLOWPATH_UNAVAILABLE_PREFIX = "flowpath_unavailable:"
 
@@ -141,6 +152,19 @@ def _geodesic_km(geom, geod) -> float:
     if t in ("MultiLineString", "GeometryCollection"):
         return sum(_geodesic_km(g, geod) for g in geom.geoms)
     return 0.0
+
+
+class _NetworkError(Exception):
+    """A network read that cannot be trusted; the message is the flag reason."""
+
+
+def _within_raster(path: Path, polygon) -> bool:
+    import rasterio
+
+    with rasterio.open(path) as src:
+        b = src.bounds
+    minx, miny, maxx, maxy = polygon.bounds
+    return minx >= b.left and maxx <= b.right and miny >= b.bottom and maxy <= b.top
 
 
 def clip_reaches(reaches, polygon) -> "Any":
@@ -310,26 +334,34 @@ def profile_slopes(dist_m: np.ndarray, z: np.ndarray) -> Tuple[float, float, flo
     points 10 % and 85 % of the path length from the outlet, by linear interpolation.
     """
     ok = np.isfinite(z)
-    if ok.sum() < 2:
+    L = float(dist_m[-1])
+    if ok.sum() < 2 or L <= 0:
         return _NAN, _NAN, _NAN
     d, e = dist_m[ok], np.maximum.accumulate(z[ok])
-    L = float(dist_m[-1])
-    if L <= 0:
+    if d[-1] - d[0] < MIN_PROFILE_COVERAGE * L:      # the valid cells must span the path, not a sub-reach
         return _NAN, _NAN, _NAN
     z_lo, z_hi = LONGEST_PATH_PROFILE_FRACTIONS
-    cs = (e[-1] - e[0]) / (d[-1] - d[0]) if d[-1] > d[0] else _NAN
+    cs = (e[-1] - e[0]) / L                          # over the full path length MCh
     z10, z85 = np.interp([z_lo * L, z_hi * L], d, e)
     return float(cs), float((z85 - z10) / ((z_hi - z_lo) * L)), float(e[-1] - e[0])
 
 
 # ── 3. orchestration ──────────────────────────────────────────────────────────────────────────────
 
+def _clip_msg(msg: Any, n: int = 300) -> str:
+    msg = " ".join(str(msg or "").split())
+    return msg if len(msg) <= n else msg[: n - 3] + "..."
+
+
 def resolve_merit_assets(lat: float, lon: float, *, manager=None, stage: bool = True) -> MeritAssets:
     """Locate the verified ``rivers##.db`` and ``flowdir##.tif`` for the region of ``(lat, lon)``.
 
     With ``stage=True`` missing files are staged under the owner's MERIT auto-stage policy (the same one
     the ``merit_basins_hybrid`` delineation tier uses: ``AIHYDRO_MERIT_AUTO_STAGE=never|tiered|always``).
-    ``stage=False`` never downloads.
+    ``stage=False`` never downloads. A refusal by the policy (``never``, or a set larger than the
+    auto-stage limit, "confirm large download") is carried in the reason text, not only ``*_not_staged``.
+    One call may stage the vector set (``basins``, ``rivers``, ``megabasins``) and the flow direction of the
+    region: up to about 4 GB on the first call in a region.
     """
     from aihydro_watershed.merit import merit_manager as mm
     from aihydro_watershed.merit import verified_fetch as vf
@@ -351,11 +383,14 @@ def resolve_merit_assets(lat: float, lon: float, *, manager=None, stage: bool = 
     rivers_db, rivers_reason = None, None
     try:
         rivers_db = mgr.verified_asset("rivers", pfaf)
-        if rivers_db is None and allow:
-            mgr.auto_stage_vectors(pfaf)
+        st_msg = ""
+        if rivers_db is None and stage:
+            # The manager applies the policy itself (never / tiered size limit) and says why it did not stage.
+            st = mgr.auto_stage_vectors(pfaf)
+            st_msg = _clip_msg(getattr(st, "message", ""))
             rivers_db = mgr.verified_asset("rivers", pfaf)
         if rivers_db is None:
-            rivers_reason = "rivers_not_staged"
+            rivers_reason = "rivers_not_staged" + (f" ({st_msg})" if st_msg else "")
     except vf.AssetIntegrityError:
         rivers_reason = "rivers_integrity_check_failed"
     except Exception as exc:  # noqa: BLE001
@@ -364,11 +399,13 @@ def resolve_merit_assets(lat: float, lon: float, *, manager=None, stage: bool = 
     flowdir, flowdir_reason = None, None
     try:
         flowdir = mgr.flowdir_path(pfaf)
-        if flowdir is None and allow:
-            mgr.auto_stage_flowdir(pfaf)
+        fl_msg = ""
+        if flowdir is None and stage:
+            st = mgr.auto_stage_flowdir(pfaf)
+            fl_msg = _clip_msg(getattr(st, "message", ""))
             flowdir = mgr.flowdir_path(pfaf)
         if flowdir is None:
-            flowdir_reason = "flowdir_not_staged"
+            flowdir_reason = "flowdir_not_staged" + (f" ({fl_msg})" if fl_msg else "")
     except Exception as exc:  # noqa: BLE001
         flowdir_reason = f"flowdir_unreadable:{type(exc).__name__}"
     return MeritAssets(pfaf, rivers_db, flowdir, rivers_reason, flowdir_reason)
@@ -384,6 +421,11 @@ def _read_flowdir_window(flowdir: Path, polygon, margin_cells: int = 2):
             raise ValueError("flowdir_not_geographic")
         res = abs(float(src.transform.a))
         minx, miny, maxx, maxy = polygon.bounds
+        b = src.bounds
+        if maxx < b.left or minx > b.right or maxy < b.bottom or miny > b.top:
+            raise ValueError("polygon_outside_flowdir")
+        if minx < b.left or maxx > b.right or miny < b.bottom or maxy > b.top:
+            raise ValueError("polygon_exceeds_flowdir")      # the raster would cut the basin and its flow path
         m = margin_cells * res
         win = from_bounds(minx - m, miny - m, maxx + m, maxy + m, transform=src.transform)
         win = win.round_offsets(op="floor").round_lengths(op="ceil")
@@ -394,6 +436,9 @@ def _read_flowdir_window(flowdir: Path, polygon, margin_cells: int = 2):
             raise ValueError("polygon_outside_flowdir") from exc
         if win.width < 1 or win.height < 1:
             raise ValueError("polygon_outside_flowdir")
+        n_cells = int(win.width) * int(win.height)
+        if n_cells > MAX_FLOWDIR_CELLS:
+            raise ValueError(f"polygon_too_large:{n_cells}_cells_over_{MAX_FLOWDIR_CELLS}")
         arr = src.read(1, window=win)
         return arr, src.window_transform(win)
 
@@ -427,13 +472,17 @@ def compute_stream_network_metrics(
     assets: Optional[MeritAssets] = None,
     manager=None,
     stage: bool = True,
+    threshold_km2: Optional[float] = None,
 ) -> StreamNetworkResult:
     """The eight stream-network metrics for a basin polygon (EPSG:4326), with metadata and flags.
 
     ``dem`` is a rioxarray elevation raster used only for the elevation profile (Cs, Slope_10_85); without
     it those two are NaN with ``flowpath_unavailable:elevation_unavailable``. ``assets`` bypasses file
-    resolution (tests, or a caller that already staged the region).
+    resolution (tests, or a caller that already staged the region). A basin smaller than ``threshold_km2``
+    (default :data:`STREAM_NETWORK_THRESHOLD_KM2`) has no network metrics: a larger river that merely grazes
+    it must not produce a sliver density.
     """
+    thr = STREAM_NETWORK_THRESHOLD_KM2 if threshold_km2 is None else float(threshold_km2)
     res = StreamNetworkResult()
     meta = res.meta
     meta.update(
@@ -470,14 +519,21 @@ def compute_stream_network_metrics(
     else:
         try:
             from aihydro_watershed.merit.basins_store import read_river_reaches
+            if a.flowdir is not None and not _within_raster(a.flowdir, geom):
+                # the flow-direction raster spans the region, so it bounds the region's reaches too
+                raise _NetworkError("polygon_exceeds_region")
             reaches = read_river_reaches(a.rivers_db, geom.bounds)
             table = clip_reaches(reaches, geom)
             meta["n_reaches"] = int(len(table))
             meta["n_links_counted"] = int((table["fraction"] >= LINK_MIN_INSIDE_FRACTION).sum()) if len(table) else 0
-            if len(table) == 0:
+            if np.isfinite(DA_km2) and DA_km2 < thr:
                 res.flags.append(BELOW_THRESHOLD_FLAG)
+            elif len(table) == 0:
+                res.flags.append(NETWORK_UNAVAILABLE_PREFIX + "no_reaches_in_region")
             else:
                 res.metrics.update(network_metrics(table, DA_km2, Lp_km, H_m))
+        except _NetworkError as exc:
+            res.flags.append(NETWORK_UNAVAILABLE_PREFIX + str(exc))
         except Exception as exc:  # noqa: BLE001
             log.warning("stream network read failed: %s", exc)
             res.flags.append(NETWORK_UNAVAILABLE_PREFIX + f"read_failed:{type(exc).__name__}")
@@ -514,6 +570,11 @@ def compute_stream_network_metrics(
     ox, oy = tf * (fp.outlet_rc[1] + 0.5, fp.outlet_rc[0] + 0.5)
     _, _, off = _geod().inv(ox, oy, outlet_lon, outlet_lat)
     meta["flowpath_outlet_offset_km"] = float(off) / 1000.0
+    h, v, _d = _step_length_tables(tf, arr.shape)
+    cell_km = float(max(h[fp.outlet_rc[0]], np.nan_to_num(v[fp.outlet_rc[0]]))) / 1000.0
+    meta["flowpath_outlet_offset_threshold_km"] = OUTLET_OFFSET_CELLS * cell_km
+    if meta["flowpath_outlet_offset_km"] > OUTLET_OFFSET_CELLS * cell_km:
+        res.flags.append(OUTLET_OFFSET_FLAG)
 
     if dem is None:
         res.flags.append(FLOWPATH_UNAVAILABLE_PREFIX + "elevation_unavailable")
@@ -521,12 +582,18 @@ def compute_stream_network_metrics(
     try:
         vals, dtf = _dem_arrays(dem)
         z = sample_footprint_min(vals, dtf, fp.rows, fp.cols, tf)
+        coverage = float(np.isfinite(z).mean())
+        meta["flowpath_elevation_coverage"] = coverage
+        if 0 < coverage < MIN_PROFILE_COVERAGE:
+            res.flags.append(FLOWPATH_UNAVAILABLE_PREFIX + "elevation_gaps")
+            return res
         cs, s1085, _ = profile_slopes(fp.dist_m, z)
     except Exception as exc:  # noqa: BLE001
         res.flags.append(FLOWPATH_UNAVAILABLE_PREFIX + f"elevation_unavailable:{type(exc).__name__}")
         return res
     if not (np.isfinite(cs) and np.isfinite(s1085)):
-        res.flags.append(FLOWPATH_UNAVAILABLE_PREFIX + "elevation_unavailable:no_valid_dem_along_path")
+        res.flags.append(FLOWPATH_UNAVAILABLE_PREFIX + (
+            "elevation_unavailable:no_valid_dem_along_path" if coverage == 0 else "elevation_gaps"))
         return res
     res.metrics["Cs_m_per_m"] = cs
     res.metrics["Slope_10_85_m_per_m"] = s1085

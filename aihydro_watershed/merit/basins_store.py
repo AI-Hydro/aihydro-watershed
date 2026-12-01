@@ -62,6 +62,28 @@ class _Topology:
         return [int(self.comids[i]) for i in out]
 
 
+def read_river_reaches(rivers_db: Path, bbox: tuple[float, float, float, float]) -> gpd.GeoDataFrame:
+    """MERIT-Basins reaches whose bounding box meets ``bbox`` (EPSG:4326 ``minx, miny, maxx, maxy``).
+
+    Columns ``comid``, ``lengthkm`` (km), ``uparea`` (km2), ``sorder`` and ``nextdownid`` plus the line
+    geometry, read from the ``rivers`` layer of ``rivers##.db``. The geometry is returned as stored
+    (digitised downstream to upstream); callers clip it to the basin themselves.
+    """
+    # In the published files ``comid`` is the table's integer primary key, which GDAL exposes as the feature
+    # id rather than as a field, so it is taken from the index; a file that stores it as a field also works.
+    gdf = gpd.read_file(rivers_db, layer="rivers", bbox=tuple(float(v) for v in bbox), fid_as_index=True)
+    if "comid" not in gdf.columns:
+        gdf["comid"] = gdf.index.astype("int64")
+    keep = [c for c in ("comid", "lengthkm", "uparea", "sorder", "nextdownid") if c in gdf.columns]
+    gdf = gdf[keep + ["geometry"]]
+    gdf = gdf[gdf.geometry.notna() & ~gdf.geometry.is_empty]
+    if gdf.crs is None:
+        gdf = gdf.set_crs(4326)
+    elif gdf.crs.to_epsg() != 4326:
+        gdf = gdf.to_crs(4326)
+    return gdf.reset_index(drop=True)
+
+
 class BasinsStore:
     def __init__(self, basins_db: Path, rivers_db: Path | None = None):
         self.basins_db = Path(basins_db)
@@ -148,6 +170,12 @@ class BasinsStore:
         with closing(sqlite3.connect(f"file:{self.rivers_db}?mode=ro", uri=True)) as con:
             row = con.execute("SELECT uparea FROM rivers WHERE comid = ?", (int(comid),)).fetchone()
         return float(row[0]) if row and row[0] is not None else None
+
+    def river_reaches(self, bbox: tuple[float, float, float, float]) -> gpd.GeoDataFrame:
+        """Reaches meeting ``bbox``; see :func:`read_river_reaches`. Needs ``rivers_db``."""
+        if self.rivers_db is None or not self.rivers_db.exists():
+            raise FileNotFoundError("rivers##.db is not staged")
+        return read_river_reaches(self.rivers_db, bbox)
 
     def river_line(self, comid: int) -> LineString | None:
         """River-reach line of ``comid`` in EPSG:4326, digitised downstream to upstream, or ``None``.

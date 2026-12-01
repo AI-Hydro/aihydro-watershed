@@ -41,6 +41,16 @@ except ImportError:
 
 log = logging.getLogger(__name__)
 
+# Quality flag for the stream-network metrics. ``_compute_stream_metrics_approximate`` does not
+# extract a stream network: drainage density is an empirical function of relief, main-channel
+# length is 1.5 x basin length, and the rest is derived from those two. These ten keys are
+# stand-ins, not measurements, and every output path labels them.
+APPROXIMATED_NO_STREAM_NETWORK = "APPROXIMATED_NO_STREAM_NETWORK"
+APPROXIMATED_STREAM_ATTRS: Tuple[str, ...] = (
+    "D_km_per_km2", "Rn", "C_km2_per_km", "Rf", "Cf_per_km2", "MCh_km",
+    "Cs_m_per_m", "Slope_10_85_m_per_m", "HKR", "G_Gray",
+)
+
 
 def _metric_crs_for_geom(geom) -> str:
     """Return an appropriate metric CRS for the geometry's centroid location.
@@ -170,8 +180,11 @@ def extract_geomorphic_parameters(
     - Shape indices (5): Rff, Rc, Re, Sb, Ru
     - Relief metrics (3): H, Rh, Rp
     - Slope characteristics (2): Ls, Cs
-    - Stream network (7): D, Rn, C, Rf, Cf, MCh, Slope_10_85
-    - Advanced indices (3): HKR, G, M
+    - Stream network (7): D, Rn, C, Rf, Cf, MCh, Slope_10_85 (approximate: empirical
+      stand-ins, no stream network is extracted; see ``APPROXIMATED_STREAM_ATTRS``)
+    - Advanced indices (3): HKR, G, M (HKR and G inherit the stand-ins)
+
+    The output carries ``stream_metrics_flag`` (``APPROXIMATED_NO_STREAM_NETWORK``) on every path.
     - Additional metrics (4): % water/wetland, % urban, CN, % sinks
     """
     try:
@@ -275,6 +288,10 @@ def extract_geomorphic_parameters(
         if relief_metrics.get('flag'):
             geomorph_attrs["relief_flag"] = relief_metrics['flag']
 
+        # Label the stand-in stream metrics (values are not changed). Present on the normal and
+        # the relief-failure paths alike: a NaN here is still a stand-in-derived key.
+        geomorph_attrs["stream_metrics_flag"] = APPROXIMATED_NO_STREAM_NETWORK
+
         # Units dictionary
         geomorph_units = {
             "DA_km2": "km²",
@@ -320,7 +337,9 @@ def extract_geomorphic_parameters(
             "HKR", "G_Gray", "M_Murphey", "pct_water_wetland", "pct_urban",
             "CN_weighted", "pct_sinks"
         ]
-        return {k: np.nan for k in param_names}, {}
+        failed = {k: np.nan for k in param_names}
+        failed["stream_metrics_flag"] = APPROXIMATED_NO_STREAM_NETWORK
+        return failed, {}
 
 
 def _compute_drainage_area(geom) -> float:
@@ -634,10 +653,12 @@ def _compute_stream_metrics_approximate(
     relief_metrics: Dict[str, float]
 ) -> Dict[str, float]:
     """
-    Compute approximate stream network metrics using empirical relationships.
-    
-    Note: This provides estimates without full stream network extraction.
-    For precise values, use actual stream network from flow accumulation.
+    Compute approximate stream network metrics (empirical stand-ins, no network).
+
+    Note: this is NOT a stream-network measurement. D = 0.5 + H/1000 km/km2 (clamped to
+    [0.5, 5]), MCh = 1.5 x basin length, and Rn, C, Rf, Cf, Cs, Slope_10_85 follow from those
+    two; the callers label every derived key ``APPROXIMATED_NO_STREAM_NETWORK``. Use a
+    stream network from flow accumulation or a hydrography product for real values.
     """
     try:
         # Approximate drainage density using empirical relationship
@@ -792,7 +813,7 @@ def get_geomorphic_summary(
     summary += f"  Relief Ratio (Rh): {params['Rh']:.4f}\n"
     summary += f"  Mean Basin Slope: {params['Ls_pct']:.2f} {units['Ls_pct']}\n\n"
     
-    summary += "STREAM NETWORK (approximate):\n"
+    summary += "STREAM NETWORK (approximate: empirical stand-ins, no stream network extracted):\n"
     summary += f"  Drainage Density (D): {params['D_km_per_km2']:.3f} {units['D_km_per_km2']}\n"
     summary += f"  Stream Frequency (Cf): {params['Cf_per_km2']:.3f} {units['Cf_per_km2']}\n"
     summary += f"  Main Channel Length: {params['MCh_km']:.2f} {units['MCh_km']}\n\n"
@@ -833,7 +854,11 @@ def extract_geomorphic_parameters_result(
     Returns
     -------
     HydroResult
-        result.data: 28 float parameters + '_units' dict
+        result.data: 28 float parameters + '_units' dict, plus ``stream_metrics_flag``,
+        ``quality_flags`` (always contains ``APPROXIMATED_NO_STREAM_NETWORK``) and
+        ``approximated_attrs`` (the ten keys that are empirical stand-ins, not stream-network
+        measurements: D_km_per_km2, Rn, C_km2_per_km, Rf, Cf_per_km2, MCh_km, Cs_m_per_m,
+        Slope_10_85_m_per_m, HKR, G_Gray)
         result.meta: FAIR provenance
     """
     if not _DEPS_AVAILABLE:
@@ -856,7 +881,7 @@ def extract_geomorphic_parameters_result(
         # Convert all values to JSON-serializable floats
         clean = {}
         for k, v in params.items():
-            if isinstance(v, str):          # relief_flag: keep the reason, do not null it
+            if isinstance(v, str):          # relief_flag / stream_metrics_flag: keep the reason, do not null it
                 clean[k] = v
                 continue
             try:
@@ -865,6 +890,8 @@ def extract_geomorphic_parameters_result(
             except (TypeError, ValueError):
                 clean[k] = None
         clean["_units"] = units
+        clean["quality_flags"] = [APPROXIMATED_NO_STREAM_NETWORK]
+        clean["approximated_attrs"] = list(APPROXIMATED_STREAM_ATTRS)
 
         from aihydro_watershed._version import tool_version as _get_version, version_params as _version_params
 

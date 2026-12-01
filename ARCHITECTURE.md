@@ -95,7 +95,7 @@ aihydro_watershed/
 │
 ├── characterize/            WATERSHED SHAPE & MORPHOLOGY
 │   ├── watershed.py         area, perimeter, compactness index
-│   ├── geomorphic.py        slope, hypsometric curve, drainage density
+│   ├── geomorphic.py        slope, hypsometric curve, drainage density (empirical stand-in, flagged APPROXIMATED_NO_STREAM_NETWORK)
 │   ├── twi.py               Topographic Wetness Index (TWI)
 │   └── _dem.py              Internal DEM preparation helpers
 │

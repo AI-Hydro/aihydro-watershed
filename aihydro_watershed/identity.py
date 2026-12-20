@@ -380,8 +380,12 @@ def compare_realisations(
 
     ``a``/``b``: GeoJSON geometry or Feature (EPSG:4326) or shapely geometry.
     ``outlet_*``: ``(lon, lat)``. Areas use EPSG:6933 (equal area).
-    Returns ``{area_ratio (a/b), iou, outlet_distance_m}``; outlet distance is
-    ``None`` unless both outlets are given.
+    Returns ``{area_ratio (a/b), iou, outlet_distance_m, symmetric_difference_km2,
+    a_minus_b_km2, b_minus_a_km2}``. Outlet distance is ``None`` unless both
+    outlets are given. The difference areas (km2) are computed on the same
+    EPSG:6933 equal-area polygons as ``area_ratio``/``iou``;
+    ``symmetric_difference_km2 = a_minus_b_km2 + b_minus_a_km2``. Inputs are
+    always taken to be EPSG:4326 (no other input CRS is supported here).
     """
     import shapely.ops
     from pyproj import Geod, Transformer
@@ -395,6 +399,9 @@ def compare_realisations(
         "area_ratio": (area_a / area_b) if area_b > 0 else None,
         "iou": (pa.intersection(pb).area / union) if union > 0 else None,
         "outlet_distance_m": None,
+        "symmetric_difference_km2": pa.symmetric_difference(pb).area / 1e6,
+        "a_minus_b_km2": pa.difference(pb).area / 1e6,
+        "b_minus_a_km2": pb.difference(pa).area / 1e6,
     }
     if outlet_a is not None and outlet_b is not None:
         _, _, dist = Geod(ellps="WGS84").inv(outlet_a[0], outlet_a[1], outlet_b[0], outlet_b[1])

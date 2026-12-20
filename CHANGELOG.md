@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added: Rational Method, IDF models and difference areas for engineering-verification checks
+
+- `terrain/rational.py`: `rational_peak(c, intensity_mm_h, area, area_unit)` (Q = C·i·A; `area_unit` in `km2`/`ha`/`m2`, divisors 3.6 / 360 / 3.6e6; strict validation, 0 < C <= 1, unknown unit raises). `printed_interval(text)` gives `(lo, hi, decimals)` for a printed decimal under a nearest-rounding half-unit assumption (comma/thousands separators, exponents and signs are rejected). `rational_peak_interval` propagates the intervals through the monotone product (Decimal arithmetic) and `check_reported(...)` returns a `RationalCheck` (computed Q, abs/relative difference vs the reported value, both intervals, overlap flag, the rounding assumption string).
+- `terrain/idf.py`: `IDFModel` protocol (units: mm/h, mm, min), `PowerLawIDF(a_of_T, b_of_T)` and `LogLinearPowerIDF(a1, a0, b1, b0)` (`I = a(T)·D**b(T)`, D in minutes), `alternating_block_hyetograph(idf, T, duration_min, step_min)` (centre-peaked; total equals `idf.depth(T, duration)`; refuses non-concave depth curves) and `implied_duration(idf, T, intensity)`. No IDF coefficients are shipped; the caller supplies them.
+- Both are re-exported from `aihydro_watershed.terrain`. Tests use synthetic, hand-checkable numbers (`tests/test_rational.py`, `tests/test_idf.py`).
+- `identity.compare_realisations` additionally returns `symmetric_difference_km2`, `a_minus_b_km2` and `b_minus_a_km2`, computed on the same EPSG:6933 equal-area polygons as `area_ratio`/`iou`. Existing keys and values are unchanged.
+- Note: the full test suite includes unmarked network tests (for example `tests/test_auto_fallback_honesty.py`) that block offline; select test files explicitly when offline.
+
 ## [0.5.0] - unreleased
 
 ### BREAKING-VALUE: the ten stream-network keys are computed from a real network, or NaN

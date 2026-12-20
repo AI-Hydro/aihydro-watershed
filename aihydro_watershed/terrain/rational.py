@@ -25,6 +25,7 @@ Decimal arithmetic is used throughout so interval endpoints are exact.
 from __future__ import annotations
 
 import math
+import numbers
 import re
 from dataclasses import dataclass
 from decimal import Decimal
@@ -46,7 +47,7 @@ AREA_UNIT_DIVISORS = {
     "m2": Decimal("3600000"),
 }
 
-_NUMBER_RE = re.compile(r"^[+]?(\d+)(?:\.(\d+))?$")
+_NUMBER_RE = re.compile(r"^[+]?(\d+)(?:\.(\d+))?$", re.ASCII)
 
 ROUNDING_ASSUMPTION = (
     "each printed decimal is the true value rounded to nearest at its last printed "
@@ -64,11 +65,17 @@ def _divisor(area_unit: str) -> Decimal:
 
 
 def _positive_finite(name: str, value: float) -> Decimal:
-    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+    if isinstance(value, bool) or not isinstance(value, (numbers.Real, Decimal)):
         raise TypeError(f"{name} must be a real number, got {type(value).__name__}")
-    if not math.isfinite(float(value)) or float(value) <= 0:
+    try:
+        fv = float(value)
+    except OverflowError:
+        raise ValueError(f"{name} is too large, got {value!r}") from None
+    if not math.isfinite(fv) or fv <= 0:
         raise ValueError(f"{name} must be positive and finite, got {value!r}")
-    return Decimal(str(value)) if not isinstance(value, Decimal) else value
+    if isinstance(value, Decimal):
+        return value
+    return Decimal(str(value)) if isinstance(value, (int, float)) else Decimal(repr(fv))
 
 
 def _validate(c, intensity_mm_h, area, area_unit) -> Tuple[Decimal, Decimal, Decimal, Decimal]:

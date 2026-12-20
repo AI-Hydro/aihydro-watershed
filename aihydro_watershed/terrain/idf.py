@@ -20,6 +20,7 @@ reported intensity corresponds to.
 from __future__ import annotations
 
 import math
+import numbers
 from typing import Callable, List, Protocol, runtime_checkable
 
 __all__ = [
@@ -49,10 +50,20 @@ class IDFModel(Protocol):
     def depth(self, T: float, D_min: float) -> float: ...
 
 
+#: Upper bound on blocks per hyetograph; guards against unit mistakes (e.g. seconds as minutes).
+MAX_HYETOGRAPH_BLOCKS = 100_000
+
+
 def _pos(name: str, v: float) -> float:
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:
+    if isinstance(v, bool) or not isinstance(v, numbers.Real):
+        raise ValueError(f"{name} must be a real number, got {type(v).__name__}")
+    try:
+        fv = float(v)
+    except OverflowError:
+        raise ValueError(f"{name} is too large, got {v!r}") from None
+    if not math.isfinite(fv) or fv <= 0:
         raise ValueError(f"{name} must be positive and finite, got {v!r}")
-    return float(v)
+    return fv
 
 
 class PowerLawIDF:
@@ -100,6 +111,8 @@ class LogLinearPowerIDF(PowerLawIDF):
 def implied_duration(idf: IDFModel, T: float, intensity_mm_h: float) -> float:
     """Duration (min) at which the model gives ``intensity_mm_h`` at return period T.
 
+    Extrapolation beyond the durations the IDF was fitted on is not checked.
+
     Solves ``a·D**b = I`` as ``D = (I/a)**(1/b)``; needs a power-law model
     (``coefficients``) and ``b != 0``.
     """
@@ -109,7 +122,13 @@ def implied_duration(idf: IDFModel, T: float, intensity_mm_h: float) -> float:
     a, b = idf.coefficients(T)
     if b == 0:
         raise ValueError("b(T) == 0: intensity is independent of duration, cannot invert")
-    return float((i / a) ** (1.0 / b))
+    try:
+        return float((i / a) ** (1.0 / b))
+    except OverflowError:
+        raise ValueError(
+            f"implied duration overflows for T={T}, I={i}, a={a}, b={b}; "
+            "the intensity is far outside the model's range"
+        ) from None
 
 
 def alternating_block_hyetograph(
@@ -128,6 +147,11 @@ def alternating_block_hyetograph(
     duration_min, step_min = _pos("duration_min", duration_min), _pos("step_min", step_min)
     ratio = duration_min / step_min
     n = round(ratio)
+    if n > MAX_HYETOGRAPH_BLOCKS:
+        raise ValueError(
+            f"{n} blocks exceeds the limit of {MAX_HYETOGRAPH_BLOCKS}; check the units of "
+            "duration_min and step_min (both minutes)"
+        )
     if n < 1 or abs(ratio - n) > 1e-9 * max(1.0, ratio):
         raise ValueError("duration_min must be an integer multiple of step_min")
     cum = [0.0] + [idf.depth(T, k * step_min) for k in range(1, n + 1)]

@@ -93,3 +93,10 @@ def test_check_reported_units_and_validation():
         check_reported("0.5", "60", "2", "acre", "16.7")
     with pytest.raises(ValueError):
         check_reported("0.5", "60", "2", "km2", "0")
+
+
+def test_numpy_scalars_accepted_and_unicode_digits_rejected():
+    np = pytest.importorskip("numpy")
+    assert rational_peak(np.float64(0.5), np.int64(10), np.int64(36), "km2") == pytest.approx(50.0)
+    with pytest.raises(ValueError):
+        printed_interval("١٢.٥")

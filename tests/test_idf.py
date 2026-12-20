@@ -85,3 +85,15 @@ def test_hyetograph_rejects_bad_inputs():
     convex = PowerLawIDF(lambda T: 10.0, lambda T: 0.5)  # depth convex in D
     with pytest.raises(ValueError):
         alternating_block_hyetograph(convex, 10, 60, 10)
+
+
+def test_hyetograph_block_limit_guards_unit_mistakes():
+    idf = LogLinearPowerIDF(0.0, 100.0, 0.0, -0.5)
+    with pytest.raises(ValueError, match="exceeds the limit"):
+        alternating_block_hyetograph(idf, 10, 1e9, 1)
+
+
+def test_implied_duration_overflow_is_valueerror():
+    idf = LogLinearPowerIDF(0.0, 10.0, 0.0, 1e-4)
+    with pytest.raises(ValueError, match="overflows"):
+        implied_duration(idf, 10, 500.0)

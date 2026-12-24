@@ -310,3 +310,17 @@ def test_pysheds_snap_out_reports_snapped_cell_on_grid():
     assert out["crs"] == "EPSG:32616" and out["resolution_m"] == pytest.approx(30.0)
     x, y = pyproj.Transformer.from_crs(4326, 32616, always_xy=True).transform(out["lon"], out["lat"])
     assert (x - 500_000) % 30 == pytest.approx(15, abs=1e-3) and (y % 30) == pytest.approx(15, abs=1e-3)
+
+
+def test_compare_realisations_symmetric_difference_area():
+    c = identity.compare_realisations(SQUARE, SQUARE2)
+    # SQUARE is a subset of SQUARE2: only b-a is non-empty, and
+    # area_ratio = |A|/|B| with |B| = |A| + (b-a)  =>  (b-a) = |B| (1 - ratio)
+    assert c["a_minus_b_km2"] == pytest.approx(0.0, abs=1e-6)
+    assert c["b_minus_a_km2"] > 0
+    assert c["symmetric_difference_km2"] == pytest.approx(c["b_minus_a_km2"])
+    # a 1 deg x 1 deg cell near 40.5N is roughly 9.4e3 km2: sanity band for the unit (km2)
+    area_b = c["b_minus_a_km2"] / (1 - c["area_ratio"])
+    assert 9.0e3 < area_b * c["area_ratio"] < 9.8e3
+    same = identity.compare_realisations(SQUARE, SQUARE)
+    assert same["symmetric_difference_km2"] == pytest.approx(0.0, abs=1e-6)
